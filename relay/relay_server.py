@@ -213,6 +213,9 @@ class Session(threading.Thread):
         self.gate_hold = 0
         self.gate_since = 0.0
         self.play_until = 0.0
+        # 这一轮播报是什么时候开始的。play_until 只是"最后发帧时刻 + 尾巴"，
+        # 发送线程只要还在发就会被无限续期，所以必须单独记一个起点来兜底上限。
+        self.play_started = 0.0
         self.echo_dropped = 0
         self.echo_dropped_last = 0
         # 闸门合上时从缓冲里抢回来上交的段数（见 handle_audio 里的 salvaged）
@@ -348,6 +351,8 @@ class Session(threading.Thread):
                         if delay > 0:
                             time.sleep(delay)
                 # 以"真正发出去"为准刷新播报尾巴，而不是以入队为准
+                if time.monotonic() >= self.play_until:
+                    self.play_started = time.monotonic()  # 新一轮播报开始
                 self.play_until = time.monotonic() + self.mute_guard_s
             self._send_now(ftype, seq, payload, flags)
 
@@ -368,6 +373,15 @@ class Session(threading.Thread):
                 # 流水线卡死时的兜底，否则麦克风永久关着
                 print("mute gate held too long, force release", flush=True)
                 self.gate_hold = 0
+            # 播报闸门也必须封顶。play_until 是"最后发帧时刻 + 350 ms"，只要发送
+            # 线程还在发帧就会被一直续期；万一它对着一句话反复补帧（比如下行队列
+            # 不消费、或 TTS 流卡住），麦克风就永久关着，现场就是"长时间不翻译"。
+            # mute-max-s 原来只兜住 gate_hold，管不到这条路。
+            if self.play_until and now - self.play_started > self.mute_max_s:
+                print(f"playback gate held >{self.mute_max_s:.0f}s, force release",
+                      flush=True)
+                self.play_until = 0.0
+                self.play_started = 0.0
             if self.gate_hold or now < self.play_until:
                 self.echo_dropped += 1
                 # 缓冲里那半句要抢回来。
@@ -391,7 +405,7 @@ class Session(threading.Thread):
                 if (len(self.segment) >= max(self.min_segment_frames, 30)
                         and self._has_speech(self.segment)):
                     salvaged = len(self.segment)
-                    self.flush_segment()
+                    self.flush_segment("gate")
                     self.salvaged += 1
                     print(f"gate closing, salvaged {salvaged} frames "
                           f"({salvaged * 0.04:.2f}s) as a new segment", flush=True)
@@ -408,16 +422,36 @@ class Session(threading.Thread):
         self.segment.append((seq, flags, payload))
         # 句首门槛高、句中门槛低（滞回），两个都跟着噪声底走，所以换个人、换个
         # 距离、换个车间都不用重调参数。
+        #
+        # 🔴 2026-11-30 修：两个门槛原来**用反了方向**，是"很久不翻译"的根因。
+        #
+        # 原写法是 `silent_run == 0`（认为在说话）用 start_ratio=2.5（高门槛）
+        # 判静音、`silent_run > 0`（认为在静音）用 cont_ratio=1.15（低门槛）判
+        # 回语音。看着像滞回，实际上每次都在最不该触发的那一侧触发：
+        #   · 说话中：噪声 61 只要 < 2.5×61=152 就判"静音" → silent_run 开始涨
+        #   · 静音中：噪声抖一帧到 1.15×61=70 以上就判"回头说话" → silent_run 归零
+        # 办公室/车间的背景噪声（空调、风扇、远处机床）恰好在 61~150 之间持续
+        # 波动，于是 silent_run 在 0/1 之间乒乓，**永远数不到 25**，段只能一路
+        # 攒到 max_segment_frames 硬切。日志现场：303 个段里 175 帧（=7 s 上限）
+        # 出现 50 次、174 帧 20 次、173 帧 5 次——约一半的段是硬切出来的。
+        # 用户听感就是"说完了要等七八秒才反应"，而且段越长 ASR 越慢，雪上加霜。
+        #
+        # 现在按滞回的本意来：**判静音用低门槛（容易判）、判回到说话用高门槛
+        # （必须明显高过噪声）**。背景噪声就再也无法把静音计数清零了。
         if self.silent_run == 0:
-            threshold = max(self.rms_floor, self.noise * self.start_ratio)
-        else:
             threshold = max(self.rms_floor * 0.55, self.noise * self.cont_ratio)
+        else:
+            threshold = max(self.rms_floor, self.noise * self.start_ratio)
         if level < threshold:
             self.silent_run += 1
         else:
             self.silent_run = 0
-        if self.silent_run >= self.silence_frames or len(self.segment) >= self.max_segment_frames:
-            self.flush_segment()
+        if self.silent_run >= self.silence_frames:
+            self.flush_segment("silence")
+        elif len(self.segment) >= self.max_segment_frames:
+            # 走这条就是断句没抓住句尾（或者真有人一口气说了 7 秒）。留痕，否则
+            # 下次又只能靠段长分布反推。
+            self.flush_segment("max")
 
     def _has_speech(self, frames) -> bool:
         """缓冲里这一小段到底是人话还是房间底噪。
@@ -467,7 +501,7 @@ class Session(threading.Thread):
             return pcm, 1.0
         return np.clip(a * gain, -32768, 32767).astype(np.int16).tobytes(), gain
 
-    def flush_segment(self) -> None:
+    def flush_segment(self, reason: str = "silence") -> None:
         if len(self.segment) <= self.silence_frames:
             self.segment.clear()  # 只有静音，不值得送去识别
             self.silent_run = 0
@@ -510,7 +544,7 @@ class Session(threading.Thread):
         print(
             f"[{self.addr[0]}:{self.addr[1]}] segment #{seg_id}: {len(frames)}帧 "
             f"{len(frames) * 0.04:.2f}s rms_peak={peak:.0f} noise={self.noise:.0f} "
-            f"gain={gain:.1f}x muted={muted}",
+            f"gain={gain:.1f}x muted={muted} cut={reason}",
             flush=True,
         )
         if self.dump_dir:

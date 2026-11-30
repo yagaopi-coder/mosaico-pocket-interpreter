@@ -220,6 +220,13 @@ class Session(threading.Thread):
         self.echo_dropped_last = 0
         # 闸门合上时从缓冲里抢回来上交的段数（见 handle_audio 里的 salvaged）
         self.salvaged = 0
+        # 段龄（墙钟）。帧数上限管不住"帧来得慢"：设备上行一旦丢帧或慢于实时，
+        # 120 帧可能要走十好几秒，屏幕上却一直显示"正在采集"。段龄是最后一道
+        # 保底——到了这个时间无条件切，绝不允许无限采样。
+        self.seg_started_us = 0.0
+        self.max_segment_s = getattr(opts, "max_segment_seconds", 8.0)
+        # "没结果"的提示要限频，否则连丢几段会把屏幕刷花
+        self.last_nohearing = 0.0
         # ---- 下行喂帧节拍 ----------------------------------------------
         # 设备按 16 kHz 恒速消费，播放队列只有几帧（160→320 ms）的抖动余量。
         # 每句开头先连发 pace_prime 帧把队列垫起来，之后按绝对时钟排程——
@@ -415,10 +422,13 @@ class Session(threading.Thread):
                 return
 
         # echo-segment 与 interpret 共用同一套断句逻辑，区别只在 flush 之后干什么
+        now = time.monotonic()
         level = frame_rms(payload)
         self.track_noise(level)
         if level > self.rms_max:
             self.rms_max = level
+        if not self.segment:
+            self.seg_started_us = now  # 这一帧开启新的一段
         self.segment.append((seq, flags, payload))
         # 句首门槛高、句中门槛低（滞回），两个都跟着噪声底走，所以换个人、换个
         # 距离、换个车间都不用重调参数。
@@ -448,6 +458,12 @@ class Session(threading.Thread):
             self.silent_run = 0
         if self.silent_run >= self.silence_frames:
             self.flush_segment("silence")
+        elif now - self.seg_started_us > self.max_segment_s:
+            # 段龄保底：帧数上限是按 40 ms/帧算的，可上行一旦丢帧、或者设备发得
+            # 比实时慢，120 帧就可能走上十几秒。用户看到的是"一直在采集、一直不
+            # 翻译"，而屏幕毫无异常提示——这才是最难查的那种 bug。
+            # 到点无条件切，宁可把长句切成两段，也不允许无限采样。
+            self.flush_segment("age")
         elif len(self.segment) >= self.max_segment_frames:
             # 走这条就是断句没抓住句尾（或者真有人一口气说了 7 秒）。留痕，否则
             # 下次又只能靠段长分布反推。
@@ -502,9 +518,18 @@ class Session(threading.Thread):
         return np.clip(a * gain, -32768, 32767).astype(np.int16).tobytes(), gain
 
     def flush_segment(self, reason: str = "silence") -> None:
-        if len(self.segment) <= self.silence_frames:
-            self.segment.clear()  # 只有静音，不值得送去识别
+        # 这里原来拿 silence_frames 当"太短、不值得识别"的门槛。可它同时是断句
+        # 参数：为了少把长句切断而把它调大（比如 100），所有段就都进不了识别，
+        # 而且**一句日志都不打**——2026-11-30 验证段龄保底时就踩了：临时实例用
+        # --silence-frames 200 跑，19 s 连续说话切出 0 段，屏幕上永远"正在采集"。
+        # 改成看"这段里到底有没有人声"，与断句参数解耦。
+        if len(self.segment) <= self.min_segment_frames or not self._has_speech(self.segment):
+            if self.segment:
+                print(f"[{self.addr[0]}:{self.addr[1]}] drop segment: "
+                      f"{len(self.segment)}帧 无过人声", flush=True)
+            self.segment.clear()
             self.silent_run = 0
+            self.seg_started_us = 0.0
             return
         # 去掉尾部静音：ASR 少算一点就快一点，而且尾静音容易引出幻觉词
         keep = max(1, len(self.segment) - self.silent_run)
@@ -529,6 +554,9 @@ class Session(threading.Thread):
             rest = frames[split:] + rest
             frames = frames[:split]
         self.segment = rest
+        # 撞上限切出来时会把尾巴留给下一段，那段其实"已经在说"了，起点要从现在
+        # 重新算，否则它一进来就超龄、被立刻再切一刀。
+        self.seg_started_us = time.monotonic() if rest else 0.0
         # 无论哪种切法都要把静音计数归零：留在 25 以上会让下一帧立刻再切一次，
         # 变成每帧切一段、疯狂刷空段。
         self.silent_run = 0
@@ -637,6 +665,32 @@ class Session(threading.Thread):
                 if self.submit_mute:
                     self.gate_hold = max(0, self.gate_hold - 1)
 
+    def notify_nohearing(self, seg_id: int, why: str) -> None:
+        """这一段确实说了话、但没拿到结果：必须在屏幕上留个话。
+
+        老板的原话是「界面上看一切正常，然后就被误认为仍然在采样」。确实如此：
+        中继这边丢弃或识别失败时，设备什么事件都收不到，屏幕上仍然写着
+        「正在采集，请说话」——用户会以为是自己声音太小，一直重复说。
+
+        走 mt 通道是刻意的：设备只认 mt，这样不用再刷一次固件就能把提示显示
+        出来。src 留空，设备会把提示放在译文行。限频 3 s，连丢几段不会刷屏。
+        """
+        now = time.monotonic()
+        if now - self.last_nohearing < 3.0:
+            return
+        self.last_nohearing = now
+        src, _dst = parse_pair(self.pair)
+        print(f"[{self.addr[0]}:{self.addr[1]}] segment #{seg_id} no result "
+              f"({why}), hint sent", flush=True)
+        self.send_event({
+            "t": "mt",
+            "seg": seg_id,
+            "src": "",
+            "dst": "（没听清，请再说一遍）",
+            "from": src,
+            "to": _dst,
+        })
+
     def interpret_one(self, seg_id: int, pcm: bytes) -> None:
         sent_mt = False
         pending_mt = None  # 字幕先攒着，跟第一帧音频绑在一起推
@@ -733,6 +787,10 @@ class Session(threading.Thread):
             else:
                 print(f"[{self.addr[0]}:{self.addr[1]}] segment #{seg_id} "
                       f"empty ASR result ({sec:.2f}s, peak={peak:.0f})", flush=True)
+            # 说了 2 s 以上却什么都没识别出来，得让屏幕有个交代；太短的碎片
+            # （一个"嗯"、一声咳嗽）不值得打扰用户。
+            if sec >= 2.0:
+                self.notify_nohearing(seg_id, dropped or "empty_asr")
             self.send_event({"t": "empty", "seg": seg_id})
             return
 
@@ -1062,6 +1120,10 @@ def main() -> None:
                     help="单次关麦的上限（秒）。流水线卡死时兜底解闸，避免永久收不到话")
     ap.add_argument("--no-mute", action="store_true",
                     help="关闭播报关麦（软件 AEC）。只为对照实验，正常必须开着")
+    ap.add_argument("--max-segment-seconds", type=float, default=8.0,
+                    help="一段最长攒多久（秒，按墙钟算）。帧数上限管不住"
+                         "「帧来得慢」：上行丢帧时 120 帧可能要走十几秒，屏幕却"
+                         "一直显示正在采集。到点无条件切，绝不允许无限采样")
     ap.add_argument("--max-segment-frames", type=int, default=120,
                     help="一句最长多少帧（120=4.8 s）。正常靠静音断句，这只是兜底上限。"
                          "原来是 175（7 s）：英文长句一口气十几秒不带停顿，撞上限后"

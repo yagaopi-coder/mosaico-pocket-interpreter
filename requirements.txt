@@ -1,0 +1,10 @@
+# Relay dependencies.
+# Python 3.10+ required. On 3.10 PyAV resolves to 17.x (19.x needs 3.12+).
+av>=11,<18
+numpy>=1.24
+edge-tts>=7.0
+opencc-python-reimplemented>=0.1.7
+
+# Optional: offline English TTS (~34 MB + a 63 MB voice model).
+# Skip it and set MOSAICO_TTS_FORCE_EDGE=en to use edge-tts for English instead.
+piper-tts>=1.2

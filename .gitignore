@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Secrets — never commit these
+*.local
+*.local.*
+mt_secret.local
+mosaico-relay.env
+config.json
+
+# Voice models are downloaded separately (~63 MB each)
+relay/voices/*.onnx
+relay/voices/*.onnx.json
+
+# Runtime output
+dumps/
+*.wav
+*.pcm
+*.log

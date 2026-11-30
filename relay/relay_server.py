@@ -509,10 +509,32 @@ class Session(threading.Thread):
         # 去掉尾部静音：ASR 少算一点就快一点，而且尾静音容易引出幻觉词
         keep = max(1, len(self.segment) - self.silent_run)
         frames = self.segment[:keep]
+        # 切在句尾静音上时，那截静音直接扔掉；只有撞硬上限才把尾巴留给下一段。
+        rest: list[tuple[int, int, bytes]] = []
+
+        # 撞到硬上限时，切点不能随手定在"最后一帧"。
+        #
+        # 英文长句是常态（一口气 10~15 s 不带停顿），撞上限就意味着这句话被迫
+        # 在中间断开。切在哪儿差别很大：切在两个词之间（能量低谷）两边都还是
+        # 完整的话；切在一个词的元音上，前半段结尾会拖一个半音节，后半段开头
+        # 是个残词，两边 ASR 都容易听错。
+        #
+        # 所以从最近 ~1.2 s 里挑能量最低的一帧当切点，剩下的帧留给下一段。
+        if reason == "max" and len(frames) > 40:
+            look = min(30, len(frames) // 2)
+            tail = frames[-look:]
+            tail_levels = [frame_rms(p) for _, _, p in tail]
+            k = min(range(len(tail_levels)), key=lambda i: tail_levels[i])
+            split = len(frames) - look + k + 1
+            rest = frames[split:] + rest
+            frames = frames[:split]
+        self.segment = rest
+        # 无论哪种切法都要把静音计数归零：留在 25 以上会让下一帧立刻再切一次，
+        # 变成每帧切一段、疯狂刷空段。
+        self.silent_run = 0
+
         levels = [frame_rms(p) for _, _, p in frames]
         peak = max(levels) if levels else 0.0
-        self.segment.clear()
-        self.silent_run = 0
 
         if len(frames) < self.min_segment_frames:
             # 太短的一段不可能识别出东西，送进去只会换来幻觉或空结果
@@ -1040,9 +1062,12 @@ def main() -> None:
                     help="单次关麦的上限（秒）。流水线卡死时兜底解闸，避免永久收不到话")
     ap.add_argument("--no-mute", action="store_true",
                     help="关闭播报关麦（软件 AEC）。只为对照实验，正常必须开着")
-    ap.add_argument("--max-segment-frames", type=int, default=175,
-                    help="一句最长多少帧（175=7 s）。正常靠静音断句，这只是兜底上限——"
-                         "设小了会把长句从中间切掉")
+    ap.add_argument("--max-segment-frames", type=int, default=120,
+                    help="一句最长多少帧（120=4.8 s）。正常靠静音断句，这只是兜底上限。"
+                         "原来是 175（7 s）：英文长句一口气十几秒不带停顿，撞上限后"
+                         "第一段要等 7 s 才切、再加 1.6 s 识别，用户说长句时会有近 "
+                         "10 s 完全没反应，观感就是「长句捕捉不到」。改成 4.8 s 后第一"
+                         "段出得早，代价是长句会被切成几段分别翻译（同传本来就是逐段翻）")
     ap.add_argument(
         "--startup-tone-ms",
         type=int,

@@ -19,6 +19,7 @@ import json
 import math
 import os
 import queue
+import select
 import socket
 import struct
 import threading
@@ -274,6 +275,12 @@ class Session(threading.Thread):
             self.conn.sendall(encode_frame(ftype, seq, payload, flags))
             if ftype in (TYPE_AUDIO_DOWN_PCM, TYPE_AUDIO_DOWN_STREAM):
                 self.stats.frames_down += 1
+        except socket.timeout:
+            # 公网中继上几百毫秒的发送停顿很常见（跨境线路、移动上行都会）。
+            # 丢掉这一帧就够——拆掉整条会话等于把后面几句译文一起扔掉，
+            # 设备还得重连/重新 hello/重新等首帧，用户听到的就是"断一下"。
+            # 只计数，真死链交给 run() 的空闲判定。
+            self.tx_stall += 1
         except OSError as exc:
             print(f"[{self.addr[0]}:{self.addr[1]}] send failed: {exc}", flush=True)
             self.running = False
@@ -802,13 +809,22 @@ class Session(threading.Thread):
         self.emit_startup_tone(self.startup_tone_ms)
         if self.interp:
             threading.Thread(target=self.worker_loop, daemon=True).start()
-        self.conn.settimeout(0.5)
+        # 原来这里 settimeout(0.5)：一个超时同时管收和发。局域网够用，
+        # 放到公网上就成了病根——跨境/移动链路一次不到 1 秒的停顿，sendall
+        # 就抛 timed out，整条会话被拆掉，设备重连花 2~4 秒，听感是"断续"。
+        # 现在收帧交给 select 轮询（仍是 0.5 s 一拍，心跳节奏不变），socket
+        # 本身放宽到 10 s，只有真的死链才会让它抛。
+        self.conn.settimeout(10.0)
         while self.running:
             try:
-                chunk = self.conn.recv(4096)
-                if not chunk:
-                    print(f"[{self.addr}] peer closed the connection", flush=True)
-                    break  # 对端正常关闭：必须跳出，否则空转
+                ready, _, _ = select.select([self.conn], [], [], 0.5)
+                if ready:
+                    chunk = self.conn.recv(4096)
+                    if not chunk:
+                        print(f"[{self.addr}] peer closed the connection", flush=True)
+                        break  # 对端正常关闭：必须跳出，否则空转
+                else:
+                    chunk = b""
             except socket.timeout:
                 chunk = b""
             except OSError as exc:

@@ -115,11 +115,18 @@ def _cloud_guard(text, language, duration):
     """
     if not text:
         return text, ""
-    if duration >= 0.5:
-        # 正常语速中文 4~6 字/秒、日语相近；超过 14 字/秒基本只能是幻觉
-        if len(text) / duration > 14:
-            return text, "too_fast"
     script = _detect_script(text)
+    if duration >= 0.5:
+        # 阈值必须按"字符密度"分档，不能拿中文的尺子去量英文。
+        #
+        # 中文/日文正常语速 4~6 字/秒，14 已经放得很宽；但英语是拼音文字，
+        # 一句话折算成字符是 15~22 字符/秒（一个词约 5 个字母），用 14 去卡，
+        # **正常语速就会整段被判成幻觉**。2026-11-30 真机实测：英文段落大多被
+        # too_fast 丢掉，用户看到的就是"英文转不了中文、也没有回放"。
+        # 拉丁文字单独给 30（≈5.5 词/秒），只有整段编造才够得着。
+        limit = 30 if script == "en" else 14
+        if len(text) / duration > limit:
+            return text, "too_fast"
     if language in ("zh", "yue"):
         # 选的是中文，回来假名 = 被当成日语整段编了。这条实测必然要拦：
         # 日文假名不会在中文口语里自然出现，宁可丢一句。

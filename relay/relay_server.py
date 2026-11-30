@@ -659,9 +659,24 @@ class Session(threading.Thread):
         if not res:
             # 幻觉护栏丢掉的段要留痕，否则现场只看到"没反应"，没法判断是被挡了
             # 还是没听清。
+            #
+            # 2026-11-30 补：`dropped` 为空（ASR 老老实实返回空文本）时原来一句
+            # 都不打，现场表现就是"这句彻底消失了"——用户那次三句英文转不了中文，
+            # 日志里连个编号都找不到，只能靠排除法猜。空结果必须留痕，并且要带上
+            # 段长和峰值电平：段长过短说明断句切碎了，电平过低说明麦克风没收到
+            # 人声（闸门误关/设备没开麦），这两个是完全不同的故障。
+            sec = len(pcm) / float(SAMPLE_RATE * 2)
+            try:
+                peak = float(np.abs(np.frombuffer(pcm, dtype=np.int16)).max())
+            except ValueError:  # 空 buffer
+                peak = 0.0
             if dropped:
                 print(f"[{self.addr[0]}:{self.addr[1]}] segment #{seg_id} "
-                      f"dropped by ASR guard: {dropped}", flush=True)
+                      f"dropped by ASR guard: {dropped} "
+                      f"({sec:.2f}s, peak={peak:.0f})", flush=True)
+            else:
+                print(f"[{self.addr[0]}:{self.addr[1]}] segment #{seg_id} "
+                      f"empty ASR result ({sec:.2f}s, peak={peak:.0f})", flush=True)
             self.send_event({"t": "empty", "seg": seg_id})
             return
 
